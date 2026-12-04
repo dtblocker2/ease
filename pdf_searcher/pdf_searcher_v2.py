@@ -37,11 +37,12 @@ import fitz  # PyMuPDF
 #  Use a raw string (r"...") so the backslashes work on Windows.
 #  Example: r"C:\Tools\PDFReader\pdf_reader.exe"
 # ======================================================================
-PDF_READER_EXE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),  # parent of pdf_search
-    "kokoro-tts",
-    "pdf_ocr_reader.exe",
-)
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(sys.executable)    # main folder, where the built exe sits
+else:
+    APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # parent of pdf_searcher
+
+PDF_READER_EXE = os.path.join(APP_DIR, "pdf_ocr_reader.exe")
 
 # ---------------------------------------------------------------- worker side
 

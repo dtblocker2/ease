@@ -2,6 +2,14 @@
 
 Ease is a desktop PDF reader that shows the full PDF (like a browser viewer) and reads it aloud in a natural, human-sounding voice using the Kokoro TTS model. It can also search a whole folder of PDFs for a word and open the results directly in the reader. Scanned pages are OCR'd automatically a few pages ahead of the reading position.
 
+
+## Setup
+
+1. Download both .exe files and keep in same folder
+2. make models folder in same directory as exe file and in models folder add.
+3. ONNX model from: [huggingface.co/onnx-community/Kokoro-82M-ONNX/tree/main/onnx](https://huggingface.co/onnx-community/Kokoro-82M-ONNX/tree/main/onnx)
+4. Voices from: [huggingface.co/onnx-community/Kokoro-82M-ONNX/tree/main/voices](https://huggingface.co/onnx-community/Kokoro-82M-ONNX/tree/main/voices)
+
 ## Current Features
 
 ### Reading
@@ -16,6 +24,7 @@ Ease is a desktop PDF reader that shows the full PDF (like a browser viewer) and
 - Automatic OCR of image-only (scanned) pages
 - OCR runs 3 to 5 pages ahead of the reader so playback is not interrupted
 - OCR output uses the same word/line boxes as text pages, so highlighting and click-to-mark work on both
+- Some Issue with this
 
 ### Folder search (new)
 
@@ -167,3 +176,4 @@ Settings are constants at the top of the file (`OCR_ZOOM`, `MIN_TEXT_CHARS`, `PA
 - OCR starts when you press Play or click a word on a scanned page, not when the file is opened.
 - Non-English voices (Japanese, Chinese, Hindi) may need extra dependencies in `kokoro-onnx`.
 - No link clicking, text-drag selection or thumbnail sidebar.
+- OCR Seem not to work on some file fix it
