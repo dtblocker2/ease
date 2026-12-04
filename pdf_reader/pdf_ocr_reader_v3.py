@@ -5,6 +5,7 @@ import threading
 from bisect import bisect_right
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+import sys
 
 import numpy as np
 import fitz  # PyMuPDF
@@ -26,7 +27,12 @@ try:  # crisper UI on Windows high-DPI screens
 except Exception:
     pass
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+# When packaged as an exe, look for the "models" folder next to the exe itself.
+# (In a --onefile build, __file__ points to a temporary folder, so it can't be used.)
+if getattr(sys, "frozen", False):
+    BASE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.join(BASE, "models/kokoro-v1.0.onnx")
 VOICES = os.path.join(BASE, "models/voices-v1.0.bin")
 
@@ -114,7 +120,7 @@ def merge_rects(rects):
 
 # -------------------------------------------------------------------- app
 class PdfOcrReader:
-    def __init__(self, root):
+    def __init__(self, root, file_name, page_no):
         self.root = root
         root.title("Kokoro PDF Reader (with OCR)")
         root.geometry("980x760")
@@ -143,6 +149,9 @@ class PdfOcrReader:
         threading.Thread(target=self.load_model, daemon=True).start()
         threading.Thread(target=self.ocr_worker, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        if(file_name != None):
+            self.open_pdf_initially(file_name, page_no)
 
     # ------------------------------------------------------------- UI
     def build_ui(self):
@@ -282,6 +291,9 @@ class PdfOcrReader:
         path = filedialog.askopenfilename(filetypes=[("PDF files", "*.pdf")])
         if not path:
             return
+        
+        # print("page path is:", path)
+
         self.stop()
         try:
             doc = fitz.open(path)
@@ -330,6 +342,71 @@ class PdfOcrReader:
                 msg += f" {ocr_pages} scanned pages will be OCR'd automatically ahead of reading."
         self.status.set(msg)
         self.update_range_label()
+
+    def open_pdf_initially(self, file_name, page_no):
+        # Handle this edge case -> next step is to open the page
+        try:
+            page_no = int(page_no)
+        except (TypeError, ValueError):
+            page_no = 1
+
+        path = file_name
+        
+        if not path:
+            return
+        self.stop()
+        try:
+            doc = fitz.open(path)
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open PDF:\n{e}")
+            return
+
+        self.gen += 1
+        self.doc, self.path, self.n = doc, path, len(doc)
+        self.pages, self.needs_ocr, self.ocr_err = {}, {}, {}
+        self.start = self.end = None
+        self.events = [threading.Event() for _ in range(self.n)]
+        with self.ocr_lock:
+            self.ocr_queued = set()
+        self.page_sizes = [(p.rect.width, p.rect.height) for p in doc]
+        self.caption.set("")
+
+        ocr_pages = 0
+        for i in range(self.n):
+            words = doc[i].get_text("words")
+            items = [(w[4], (w[0], w[1], w[2], w[3]), w[5], w[6])
+                        for w in words if w[4].strip()]
+            if sum(len(it[0]) for it in items) >= MIN_TEXT_CHARS:
+                self.pages[i] = build_page(items)
+                self.events[i].set()
+            else:
+                self.needs_ocr[i] = True
+                ocr_pages += 1
+            if i % 20 == 0:
+                self.status.set(f"Reading PDF... page {i + 1}/{self.n}")
+                self.root.update_idletasks()
+
+        for sp in (self.from_spin, self.to_spin):
+            sp.config(to=self.n)
+        self.from_var.set(1)
+        self.to_var.set(self.n)
+        self.total_lbl.config(text=f"of {self.n}")
+        self.fit_width()
+
+        msg = f"Loaded {os.path.basename(path)}: {self.n} pages."
+        if ocr_pages:
+            if RapidOCR is None:
+                msg += (f" {ocr_pages} scanned pages need OCR, but no OCR library is installed "
+                        "(pip install rapidocr onnxruntime).")
+            else:
+                msg += f" {ocr_pages} scanned pages will be OCR'd automatically ahead of reading."
+        self.status.set(msg)
+        self.update_range_label()
+
+        page_no = max(1, min(self.n, page_no))
+        self.from_var.set(page_no)
+        self.root.update_idletasks()
+        self.go_to_page(page_no - 1)
 
     # --------------------------------------------------- page display
     def fit_width(self):
@@ -730,6 +807,10 @@ class PdfOcrReader:
 
 
 if __name__ == "__main__":
+    # Usage: pdf_ocr_reader.exe [file_path] [page_no]
+    file_name = sys.argv[1] if len(sys.argv) > 1 else None
+    page_no = sys.argv[2] if len(sys.argv) > 2 else 1
+
     root = tk.Tk()
-    PdfOcrReader(root)
+    PdfOcrReader(root, file_name, page_no)
     root.mainloop()

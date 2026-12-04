@@ -1,2 +1,7 @@
-*/env/
+env/
 kokoro-tts/models/
+build/
+dist/
+*.exe
+*.spec
+models/
