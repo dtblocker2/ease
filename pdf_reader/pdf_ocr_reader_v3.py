@@ -1,25 +1,32 @@
+"""
+Kokoro PDF Reader (with OCR)
+
+Startup design
+--------------
+* Only tkinter + PyMuPDF are imported at start-up, so the window appears fast.
+* Kokoro / onnxruntime / sounddevice are imported only when you click "Load Model".
+* RapidOCR / numpy are imported only when a scanned page actually needs OCR.
+* PDF pages are classified (text vs scanned) lazily, page by page, so opening
+  even a very large PDF is instant.
+
+Usage:  pdf_ocr_reader.exe [file_path] [page_no]
+
+Build (folder build + Inno Setup gives the fastest launch):
+  pyinstaller --noconsole --onedir --name pdf_ocr_reader ^
+      --collect-all rapidocr --collect-all kokoro_onnx --collect-all espeakng_loader ^
+      pdf_ocr_reader_v4.py
+  Put the "models" folder (kokoro-v1.0.onnx + voices-v1.0.bin) next to the exe.
+"""
 import os
 import re
+import sys
 import queue
 import threading
 from bisect import bisect_right
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-import sys
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
-import numpy as np
-import fitz  # PyMuPDF
-import sounddevice as sd
-from kokoro_onnx import Kokoro
-
-# OCR engine: new package first, older bundled-model package as fallback
-try:
-    from rapidocr import RapidOCR
-except ImportError:
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-    except ImportError:
-        RapidOCR = None
+import fitz  # PyMuPDF (fast to import)
 
 try:  # crisper UI on Windows high-DPI screens
     import ctypes
@@ -33,12 +40,12 @@ if getattr(sys, "frozen", False):
     BASE = os.path.dirname(os.path.abspath(sys.executable))
 else:
     BASE = os.path.dirname(os.path.abspath(__file__))
-MODEL = os.path.join(BASE, "models/kokoro-v1.0.onnx")
-VOICES = os.path.join(BASE, "models/voices-v1.0.bin")
+MODEL = os.path.join(BASE, "models", "kokoro-v1.0.onnx")
+VOICES = os.path.join(BASE, "models", "voices-v1.0.bin")
 
-PAD = 12            # canvas padding (px)
-GAP = 14            # gap between pages (px)
-OCR_ZOOM = 2.0      # render scale used for OCR (2.0 = 144 dpi)
+PAD = 12             # canvas padding (px)
+GAP = 14             # gap between pages (px)
+OCR_ZOOM = 2.0       # render scale used for OCR (2.0 = 144 dpi)
 MIN_TEXT_CHARS = 20  # pages with less text than this are treated as scanned
 SENT_END = '.!?:;"\u201d'
 
@@ -51,6 +58,24 @@ LANGS = {
 
 
 # ---------------------------------------------------------------- helpers
+_rapidocr_cls = None
+
+
+def get_rapidocr():
+    """Import the OCR engine on first use. New package first, older one as fallback."""
+    global _rapidocr_cls
+    if _rapidocr_cls is None:
+        try:
+            from rapidocr import RapidOCR
+        except ImportError:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+            except ImportError:
+                return None
+        _rapidocr_cls = RapidOCR
+    return _rapidocr_cls
+
+
 def split_sentences(text):
     spans, start = [], 0
     for m in re.finditer(r"(?<=[.!?])\s+|\n+", text):
@@ -118,40 +143,64 @@ def merge_rects(rects):
     return out
 
 
+def to_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 # -------------------------------------------------------------------- app
 class PdfOcrReader:
-    def __init__(self, root, file_name, page_no):
+    def __init__(self, root, file_name=None, page_no=1):
         self.root = root
         root.title("Kokoro PDF Reader (with OCR)")
         root.geometry("980x760")
 
+        # speech engine (loaded on demand)
         self.kokoro = None
-        self.flag = None
+        self.sd = None
+        self.model_state = "idle"      # idle | loading | ready
+        self.flag = None               # set() = playback stopped
+
+        # document state
         self.doc = None
+        self.doc_lock = threading.RLock()   # PyMuPDF documents are not thread-safe
         self.path = None
-        self.gen = 0
+        self.password = None
+        self.gen = 0                   # bumped every time a PDF is opened
         self.n = 0
         self.page_sizes, self.offsets, self.total_h = [], [], 0
         self.zoom = 1.2
         self.imgs = {}
-        self.pages = {}          # page index -> PageData (when ready)
-        self.needs_ocr = {}
-        self.ocr_err = {}        # page index -> last OCR error text
-        self.events = []
-        self.start = None        # (page, unit_index)
+        self.pages = {}                # page index -> PageData (when ready)
+        self.needs_ocr = {}            # page index -> True for scanned pages
+        self.ocr_err = {}              # page index -> last OCR error text
+        self.events = []               # page index -> Event set when text is ready
+        self.start = None              # (page, unit_index)
         self.end = None
         self.render_job = None
+
+        # OCR (worker thread starts on first use)
         self.ocr_q = queue.PriorityQueue()
         self.ocr_queued = set()
         self.ocr_lock = threading.Lock()
+        self.ocr_thread = None
 
         self.build_ui()
-        threading.Thread(target=self.load_model, daemon=True).start()
-        threading.Thread(target=self.ocr_worker, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Control-o>", lambda e: self.open_pdf())
 
-        if(file_name != None):
-            self.open_pdf_initially(file_name, page_no)
+        if file_name:
+            # let the window appear first, then open the file
+            root.after(50, lambda: self.load_path(file_name, to_int(page_no, 1)))
+
+    def ui(self, fn):
+        """Run fn on the Tk main thread (safe to call from worker threads)."""
+        try:
+            self.root.after(0, fn)
+        except (RuntimeError, tk.TclError):
+            pass
 
     # ------------------------------------------------------------- UI
     def build_ui(self):
@@ -159,6 +208,8 @@ class PdfOcrReader:
         bar = ttk.Frame(r, padding=(8, 8, 8, 2))
         bar.pack(fill="x")
         ttk.Button(bar, text="Open PDF", command=self.open_pdf).pack(side="left")
+        self.load_btn = ttk.Button(bar, text="Load Model", command=self.start_model_load)
+        self.load_btn.pack(side="left", padx=(8, 0))
         self.play_btn = ttk.Button(bar, text="Play", command=self.play, state="disabled")
         self.play_btn.pack(side="left", padx=(8, 0))
         self.stop_btn = ttk.Button(bar, text="Stop", command=self.stop, state="disabled")
@@ -255,65 +306,133 @@ class PdfOcrReader:
         c.bind("<Control-0>", lambda e: self.fit_width())
 
         self.caption = tk.StringVar(value="")
-        ttk.Label(r, textvariable=self.caption, wraplength=940, padding=(10, 6),
-                  font=("Segoe UI", 12)).pack(fill="x")
+        cap = ttk.Label(r, textvariable=self.caption, wraplength=940, padding=(10, 6),
+                        font=("Segoe UI", 12))
+        cap.pack(fill="x")
+        cap.bind("<Configure>", lambda e: cap.config(wraplength=max(200, e.width - 24)))
 
         sb = ttk.Frame(r, padding=(8, 0, 8, 6))
         sb.pack(fill="x")
-        self.status = tk.StringVar(value="Loading Kokoro model...")
+        self.status = tk.StringVar(value="Open a PDF. Click Load Model when you want it read aloud.")
         ttk.Label(sb, textvariable=self.status).pack(side="left")
         self.ocr_lbl = ttk.Label(sb, text="OCR: idle", foreground="#666")
         self.ocr_lbl.pack(side="right")
         self.update_range_label()
+        self.update_buttons()
+
+    def update_buttons(self):
+        playing = self.is_playing()
+        self.play_btn.config(state="normal" if self.kokoro is not None and not playing else "disabled")
+        self.stop_btn.config(state="normal" if playing else "disabled")
 
     # ---------------------------------------------------------- model
+    def start_model_load(self):
+        if self.model_state != "idle":
+            return
+        self.model_state = "loading"
+        self.load_btn.config(state="disabled", text="Loading...")
+        self.status.set("Loading Kokoro model (the first load can take a few seconds)...")
+        threading.Thread(target=self.load_model, daemon=True).start()
+
     def load_model(self):
         try:
+            for f in (MODEL, VOICES):
+                if not os.path.isfile(f):
+                    raise FileNotFoundError(f"Missing model file: {f}")
+            import sounddevice as sd
+            from kokoro_onnx import Kokoro
             k = Kokoro(MODEL, VOICES)
             voices = sorted(k.get_voices())
         except Exception as e:
-            self.root.after(0, lambda: self.status.set(f"Model error: {e}"))
+            msg = f"{type(e).__name__}: {e}"
+            self.ui(lambda: self.model_failed(msg))
             return
-        self.kokoro = k
+        self.sd, self.kokoro = sd, k
+        self.ui(lambda: self.model_ready(voices))
 
-        def ready():
-            self.voice_box.config(values=voices)
-            if "af_heart" in voices:
-                self.voice_var.set("af_heart")
-            elif voices:
-                self.voice_var.set(voices[0])
-            self.play_btn.config(state="normal")
-            self.status.set("Ready. Open a PDF.")
-        self.root.after(0, ready)
+    def model_ready(self, voices):
+        self.model_state = "ready"
+        self.voice_box.config(values=voices)
+        if "af_heart" in voices:
+            self.voice_var.set("af_heart")
+        elif voices:
+            self.voice_var.set(voices[0])
+        self.load_btn.config(text="Model loaded", state="disabled")
+        self.update_buttons()
+        self.status.set("Model ready. Press Play." if self.n else "Model ready. Open a PDF, then press Play.")
+
+    def model_failed(self, msg):
+        self.model_state = "idle"
+        self.load_btn.config(text="Load Model", state="normal")
+        self.status.set(f"Model error: {msg}")
+        messagebox.showerror("Model error", msg)
 
     # ------------------------------------------------------ open PDF
     def open_pdf(self):
         path = filedialog.askopenfilename(filetypes=[("PDF files", "*.pdf")])
-        if not path:
-            return
-        
-        # print("page path is:", path)
+        if path:
+            self.load_path(path)
 
-        self.stop()
+    def load_path(self, path, page_no=1):
+        self.stop(quiet=True)
+        password = None
         try:
             doc = fitz.open(path)
+            if doc.needs_pass:
+                password = simpledialog.askstring("Password", "This PDF is password protected:",
+                                                  show="*", parent=self.root)
+                if not password or not doc.authenticate(password):
+                    doc.close()
+                    messagebox.showerror("Error", "Wrong or missing password.")
+                    return
+            sizes = [(p.rect.width, p.rect.height) for p in doc]
+            if not sizes:
+                raise ValueError("The PDF has no pages.")
         except Exception as e:
             messagebox.showerror("Error", f"Could not open PDF:\n{e}")
             return
 
         self.gen += 1
-        self.doc, self.path, self.n = doc, path, len(doc)
-        self.pages, self.needs_ocr, self.ocr_err = {}, {}, {}
-        self.start = self.end = None
-        self.events = [threading.Event() for _ in range(self.n)]
+        with self.doc_lock:
+            old, self.doc = self.doc, doc
+            if old is not None:
+                old.close()
+            self.path, self.password, self.n = path, password, len(sizes)
+            self.page_sizes = sizes
+            self.pages, self.needs_ocr, self.ocr_err = {}, {}, {}
+            self.events = [threading.Event() for _ in range(self.n)]
         with self.ocr_lock:
             self.ocr_queued = set()
-        self.page_sizes = [(p.rect.width, p.rect.height) for p in doc]
-        self.caption.set("")
 
-        ocr_pages = 0
-        for i in range(self.n):
-            words = doc[i].get_text("words")
+        self.start = self.end = None
+        self.caption.set("")
+        self.ocr_lbl.config(text="OCR: idle")
+        for sp in (self.from_spin, self.to_spin):
+            sp.config(to=self.n)
+        page_no = max(1, min(self.n, page_no))
+        self.from_var.set(page_no)
+        self.to_var.set(self.n)
+        self.total_lbl.config(text=f"of {self.n}")
+        self.fit_width()
+        self.go_to_page(page_no - 1)
+        self.update_range_label()
+        self.update_buttons()
+        self.status.set(f"Loaded {os.path.basename(path)}: {self.n} pages. "
+                        "Scanned pages are OCR'd automatically when needed.")
+
+    def ensure_page(self, i):
+        """Classify page i as text or scanned the first time it is needed (thread-safe)."""
+        if i in self.pages or i in self.needs_ocr:
+            return
+        with self.doc_lock:
+            if self.doc is None or not 0 <= i < self.n:
+                return
+            if i in self.pages or i in self.needs_ocr:
+                return
+            try:
+                words = self.doc[i].get_text("words")
+            except Exception:
+                words = []
             items = [(w[4], (w[0], w[1], w[2], w[3]), w[5], w[6])
                      for w in words if w[4].strip()]
             if sum(len(it[0]) for it in items) >= MIN_TEXT_CHARS:
@@ -321,92 +440,6 @@ class PdfOcrReader:
                 self.events[i].set()
             else:
                 self.needs_ocr[i] = True
-                ocr_pages += 1
-            if i % 20 == 0:
-                self.status.set(f"Reading PDF... page {i + 1}/{self.n}")
-                self.root.update_idletasks()
-
-        for sp in (self.from_spin, self.to_spin):
-            sp.config(to=self.n)
-        self.from_var.set(1)
-        self.to_var.set(self.n)
-        self.total_lbl.config(text=f"of {self.n}")
-        self.fit_width()
-
-        msg = f"Loaded {os.path.basename(path)}: {self.n} pages."
-        if ocr_pages:
-            if RapidOCR is None:
-                msg += (f" {ocr_pages} scanned pages need OCR, but no OCR library is installed "
-                        "(pip install rapidocr onnxruntime).")
-            else:
-                msg += f" {ocr_pages} scanned pages will be OCR'd automatically ahead of reading."
-        self.status.set(msg)
-        self.update_range_label()
-
-    def open_pdf_initially(self, file_name, page_no):
-        # Handle this edge case -> next step is to open the page
-        try:
-            page_no = int(page_no)
-        except (TypeError, ValueError):
-            page_no = 1
-
-        path = file_name
-        
-        if not path:
-            return
-        self.stop()
-        try:
-            doc = fitz.open(path)
-        except Exception as e:
-            messagebox.showerror("Error", f"Could not open PDF:\n{e}")
-            return
-
-        self.gen += 1
-        self.doc, self.path, self.n = doc, path, len(doc)
-        self.pages, self.needs_ocr, self.ocr_err = {}, {}, {}
-        self.start = self.end = None
-        self.events = [threading.Event() for _ in range(self.n)]
-        with self.ocr_lock:
-            self.ocr_queued = set()
-        self.page_sizes = [(p.rect.width, p.rect.height) for p in doc]
-        self.caption.set("")
-
-        ocr_pages = 0
-        for i in range(self.n):
-            words = doc[i].get_text("words")
-            items = [(w[4], (w[0], w[1], w[2], w[3]), w[5], w[6])
-                        for w in words if w[4].strip()]
-            if sum(len(it[0]) for it in items) >= MIN_TEXT_CHARS:
-                self.pages[i] = build_page(items)
-                self.events[i].set()
-            else:
-                self.needs_ocr[i] = True
-                ocr_pages += 1
-            if i % 20 == 0:
-                self.status.set(f"Reading PDF... page {i + 1}/{self.n}")
-                self.root.update_idletasks()
-
-        for sp in (self.from_spin, self.to_spin):
-            sp.config(to=self.n)
-        self.from_var.set(1)
-        self.to_var.set(self.n)
-        self.total_lbl.config(text=f"of {self.n}")
-        self.fit_width()
-
-        msg = f"Loaded {os.path.basename(path)}: {self.n} pages."
-        if ocr_pages:
-            if RapidOCR is None:
-                msg += (f" {ocr_pages} scanned pages need OCR, but no OCR library is installed "
-                        "(pip install rapidocr onnxruntime).")
-            else:
-                msg += f" {ocr_pages} scanned pages will be OCR'd automatically ahead of reading."
-        self.status.set(msg)
-        self.update_range_label()
-
-        page_no = max(1, min(self.n, page_no))
-        self.from_var.set(page_no)
-        self.root.update_idletasks()
-        self.go_to_page(page_no - 1)
 
     # --------------------------------------------------- page display
     def fit_width(self):
@@ -475,7 +508,7 @@ class PdfOcrReader:
 
     def render_visible(self):
         self.render_job = None
-        if not self.doc or not self.offsets:
+        if self.doc is None or not self.offsets:
             return
         top = self.canvas.canvasy(0)
         bottom = top + self.canvas.winfo_height()
@@ -488,13 +521,13 @@ class PdfOcrReader:
             if i in self.imgs:
                 continue
             try:
-                pix = self.doc[i].get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom), alpha=False)
+                with self.doc_lock:
+                    pix = self.doc[i].get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom), alpha=False)
                 try:
                     img = tk.PhotoImage(data=pix.tobytes("ppm"))
                 except tk.TclError:
                     img = tk.PhotoImage(data=pix.tobytes("png"))   # fallback format
             except Exception as ex:
-                print(f"Render error on page {i + 1}: {ex}")
                 self.status.set(f"Render error on page {i + 1}: {ex}")
                 continue
             item = self.canvas.create_image(PAD, self.offsets[i], anchor="nw",
@@ -545,6 +578,7 @@ class PdfOcrReader:
         page = bisect_right(self.offsets, cy) - 1
         if page < 0 or page >= self.n:
             return
+        self.ensure_page(page)
         data = self.pages.get(page)
         if data is None:
             if self.needs_ocr.get(page):
@@ -605,15 +639,22 @@ class PdfOcrReader:
     # ------------------------------------------------------------ OCR
     def request_ocr(self, pages):
         for p in pages:
+            self.ensure_page(p)
             if p in self.pages or not self.needs_ocr.get(p):
                 continue
             with self.ocr_lock:
                 if p in self.ocr_queued:
                     continue
                 self.ocr_queued.add(p)
+                if self.ocr_thread is None:         # start the worker only when first needed
+                    self.ocr_thread = threading.Thread(target=self.ocr_worker, daemon=True)
+                    self.ocr_thread.start()
+            if p < len(self.events):
+                self.events[p].clear()              # a retry must make the reader wait again
             self.ocr_q.put((p, self.gen, self.path))
 
     def run_ocr(self, engine, page):
+        import numpy as np
         pix = page.get_pixmap(matrix=fitz.Matrix(OCR_ZOOM, OCR_ZOOM), alpha=False)
         img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
         img = np.ascontiguousarray(img[:, :, ::-1])  # RGB -> BGR
@@ -640,39 +681,52 @@ class PdfOcrReader:
             page, gen, path = self.ocr_q.get()
             if gen != self.gen:
                 continue
-            err = None
+            err = data = None
             try:
-                if RapidOCR is None:
+                cls = get_rapidocr()
+                if cls is None:
                     raise RuntimeError("OCR library missing. Run: pip install rapidocr onnxruntime")
-                if doc_gen != gen:
-                    doc, doc_gen = fitz.open(path), gen
+                if doc_gen != gen:                    # the worker keeps its own PyMuPDF handle
+                    if doc is not None:
+                        doc.close()
+                    doc = fitz.open(path)
+                    if doc.needs_pass:
+                        doc.authenticate(self.password or "")
+                    doc_gen = gen
                 if engine is None:
-                    self.root.after(0, lambda: self.ocr_lbl.config(text="OCR: loading engine..."))
-                    engine = RapidOCR()
-                self.root.after(0, lambda p=page: self.ocr_lbl.config(text=f"OCR: page {p + 1}..."))
+                    self.ui(lambda: self.ocr_lbl.config(text="OCR: loading engine..."))
+                    engine = cls()
+                self.ui(lambda p=page: self.ocr_lbl.config(text=f"OCR: page {p + 1}..."))
                 data = build_page(self.run_ocr(engine, doc[page]))
             except Exception as e:
                 import traceback
                 traceback.print_exc()
                 data, err = None, f"{type(e).__name__}: {e}"
-            if gen == self.gen:
-                if err:
-                    # do not cache a failed page, so a later click or Play can retry it
-                    self.ocr_err[page] = err
-                    with self.ocr_lock:
-                        self.ocr_queued.discard(page)
-                else:
-                    self.ocr_err.pop(page, None)
-                    self.pages[page] = data
-                self.events[page].set()
-                text = f"OCR error: {err}" if err else f"OCR: page {page + 1} done ({len(data.units)} lines)"
-                self.root.after(0, lambda t=text: self.ocr_lbl.config(text=t))
-                if err:
-                    self.root.after(0, lambda t=text, p=page: self.status.set(f"Page {p + 1} - {t}"))
+            if gen != self.gen:
+                continue
+            if err:
+                # do not cache a failed page, so a later click or Play can retry it
+                self.ocr_err[page] = err
+                with self.ocr_lock:
+                    self.ocr_queued.discard(page)
+            else:
+                self.ocr_err.pop(page, None)
+                self.pages[page] = data
+            self.events[page].set()
+            text = f"OCR error: {err}" if err else f"OCR: page {page + 1} done ({len(data.units)} lines)"
+            self.ui(lambda t=text: self.ocr_lbl.config(text=t))
+            if err:
+                self.ui(lambda t=text, p=page: self.status.set(f"Page {p + 1} - {t}"))
 
     # ------------------------------------------------------- playback
+    def is_playing(self):
+        return self.flag is not None and not self.flag.is_set()
+
     def play(self):
-        if self.kokoro is None or (self.flag and not self.flag.is_set()):
+        if self.kokoro is None:
+            self.status.set("Click Load Model first.")
+            return
+        if self.is_playing():
             return
         if not self.n:
             self.status.set("Open a PDF first.")
@@ -686,15 +740,17 @@ class PdfOcrReader:
         voice = self.voice_var.get()
         speed = round(float(self.speed_var.get()), 2)
         lang = LANGS.get(voice[:2], "en-us")
-        ahead = max(3, min(5, self.ahead_var.get()))
+        try:
+            ahead = max(3, min(5, int(self.ahead_var.get())))
+        except (tk.TclError, ValueError):
+            ahead = 4
 
         self.flag = flag = threading.Event()
         q = queue.Queue(maxsize=2)
         args = (self.events, s_page, s_unit, e_page, e_unit, voice, speed, lang, ahead, q, flag)
         threading.Thread(target=self.producer, args=args, daemon=True).start()
         threading.Thread(target=self.player, args=(q, flag), daemon=True).start()
-        self.play_btn.config(state="disabled")
-        self.stop_btn.config(state="normal")
+        self.update_buttons()
         self.status.set("Reading...")
 
     def producer(self, events, s_page, s_unit, e_page, e_unit, voice, speed, lang, ahead, q, flag):
@@ -709,8 +765,10 @@ class PdfOcrReader:
         for p in range(s_page, e_page + 1):
             if flag.is_set():
                 break
-            # OCR this page and the next few pages (if they are scanned) before we need them
+            # classify this page, and OCR it and the next few pages if they are scanned
             self.request_ocr(range(p, min(p + ahead, e_page) + 1))
+            if p not in self.pages and p not in self.needs_ocr:
+                continue                              # page could not be read at all
             while not flag.is_set() and not events[p].wait(0.2):
                 pass
             if flag.is_set():
@@ -744,7 +802,7 @@ class PdfOcrReader:
         put(None)
 
     def player(self, q, flag):
-        error = None
+        error, sd = None, self.sd
         while not flag.is_set():
             try:
                 item = q.get(timeout=0.2)
@@ -756,15 +814,17 @@ class PdfOcrReader:
                 error = item[1]
                 break
             _, p, a, b, seg, samples, sr = item
-            self.root.after(0, self.show_sentence, p, a, b, seg)
+            if flag.is_set():
+                break
+            self.ui(lambda p=p, a=a, b=b, seg=seg: self.show_sentence(p, a, b, seg))
             sd.play(samples, sr)
             sd.wait()
-        self.root.after(0, self.finished, flag, error)
+        self.ui(lambda: self.finished(flag, error))
 
     def show_sentence(self, p, a, b, seg):
         self.canvas.delete("hl")
         data = self.pages.get(p)
-        if data:
+        if data and p < len(self.offsets):
             z, oy = self.zoom, self.offsets[p]
             rects = merge_rects(units_in(data, a, b))
             for x0, y0, x1, y1 in rects:
@@ -787,29 +847,30 @@ class PdfOcrReader:
             return
         flag.set()
         self.canvas.delete("hl")
-        self.play_btn.config(state="normal")
-        self.stop_btn.config(state="disabled")
+        self.update_buttons()
         self.status.set(f"Error: {error}" if error else "Done.")
 
-    def stop(self):
+    def stop(self, quiet=False):
         if self.flag:
             self.flag.set()
-        sd.stop()
+        if self.sd is not None:
+            try:
+                self.sd.stop()
+            except Exception:
+                pass
         self.canvas.delete("hl")
-        if self.kokoro is not None:
-            self.play_btn.config(state="normal")
-        self.stop_btn.config(state="disabled")
-        self.status.set("Stopped.")
+        self.update_buttons()
+        if not quiet:
+            self.status.set("Stopped.")
 
     def on_close(self):
-        self.stop()
+        self.stop(quiet=True)
         self.root.destroy()
 
 
 if __name__ == "__main__":
-    # Usage: pdf_ocr_reader.exe [file_path] [page_no]
     file_name = sys.argv[1] if len(sys.argv) > 1 else None
-    page_no = sys.argv[2] if len(sys.argv) > 2 else 1
+    page_no = to_int(sys.argv[2], 1) if len(sys.argv) > 2 else 1
 
     root = tk.Tk()
     PdfOcrReader(root, file_name, page_no)
